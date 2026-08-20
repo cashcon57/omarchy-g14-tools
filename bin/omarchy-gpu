@@ -1,0 +1,180 @@
+#!/bin/bash
+# GPU mode switching for a ROG Zephyrus G14 (GA403UI) via supergfxctl.
+#
+# On this machine the internal panel is wired to the AMD iGPU, so Integrated mode
+# keeps the display working -- the dGPU is simply removed from the render path.
+#
+# Mode changes apply on REBOOT, not logout. /etc/supergfxd.conf sets
+# always_reboot = true deliberately:
+#
+# supergfxd 5.2.7's logout path calls graphical_user_sessions_exist(), which does
+# not understand systemd's newer logind session classes ("manager",
+# "manager-early") and errors out. Its wait_logout loop then exits early, it
+# stops sddm anyway, and times out waiting for a state it never confirms -- which
+# kills the session, leaves no display manager running, and does not apply the
+# mode. Observed on this machine: logout produced a black screen and the switch
+# silently did not happen.
+#
+# always_reboot skips that path entirely: the mode is written to config and
+# applied by supergfxd at next boot.
+#
+# Recovery, if a boot ever comes up with no display: switch to a TTY (Ctrl+Alt+F2)
+# and set "mode": "Hybrid" in /etc/supergfxd.conf, then reboot.
+
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: omarchy-gpu <command>
+
+  status      Current mode and dGPU power state
+  label       Short label for the bar widget (iGPU / Hybrid / dGPU)
+  icon        Nerd Font glyph for the current mode
+  supported   Modes this machine accepts
+  bar         Tab-separated icon/label/tooltip for the bar widget
+  set <mode>  Switch mode: integrated | hybrid | dgpu (applies on reboot)
+  next        Cycle to the next supported mode
+USAGE
+}
+
+have_daemon() {
+  systemctl is-active --quiet supergfxd
+}
+
+require_daemon() {
+  if ! have_daemon; then
+    echo "supergfxd is not running (systemctl status supergfxd)" >&2
+    exit 1
+  fi
+}
+
+current() {
+  supergfxctl -g 2>/dev/null || echo "Unknown"
+}
+
+# supergfxctl's mode names are CamelCase and too long for a status bar.
+label_for() {
+  case "$1" in
+    Integrated)  echo "iGPU" ;;
+    Hybrid)      echo "Hybrid" ;;
+    AsusMuxDgpu) echo "dGPU" ;;
+    Vfio)        echo "VFIO" ;;
+    *)           echo "GPU?" ;;
+  esac
+}
+
+icon_for() {
+  case "$1" in
+    Integrated)  echo "󰍹" ;;  # display only
+    Hybrid)      echo "󰢮" ;;  # gpu, on demand
+    AsusMuxDgpu) echo "󰾲" ;;  # gpu, full power
+    *)           echo "󰍹" ;;
+  esac
+}
+
+# Accept friendly names; supergfxctl wants its own spelling.
+canonical() {
+  case "${1,,}" in
+    integrated|igpu|int) echo "Integrated" ;;
+    hybrid|hyb)          echo "Hybrid" ;;
+    dgpu|mux|asusmuxdgpu|discrete) echo "AsusMuxDgpu" ;;
+    vfio)                echo "Vfio" ;;
+    *) echo "unknown mode: $1" >&2; return 1 ;;
+  esac
+}
+
+set_mode() {
+  require_daemon
+  local want; want=$(canonical "$1") || exit 1
+  local now; now=$(current)
+
+  if [[ "$want" == "$now" ]]; then
+    notify-send -a "GPU" "Already in $(label_for "$now") mode" 2>/dev/null || true
+    echo "already $now"
+    return 0
+  fi
+
+  if ! supergfxctl -s 2>/dev/null | grep -q "$want"; then
+    echo "mode $want is not supported on this machine" >&2
+    exit 1
+  fi
+
+  # This is where polkit may prompt. supergfxctl exits non-zero if it is refused.
+  local out
+  if ! out=$(supergfxctl -m "$want" 2>&1); then
+    echo "switch to $want failed: $out" >&2
+    notify-send -u critical -a "GPU" "GPU switch failed" "$out" 2>/dev/null || true
+    exit 1
+  fi
+
+  local action; action=$(supergfxctl -p 2>/dev/null || echo "")
+  case "$action" in
+    *[Rr]eboot*)
+      notify-send -u critical -a "GPU" "$(label_for "$want") queued -- reboot to apply" \
+        "Mode change to $want is written. It takes effect on next boot." 2>/dev/null || true
+      echo "$want queued. Reboot to apply."
+      ;;
+    *[Ll]ogout*)
+      # Should not happen while always_reboot is set. If it does, say so loudly
+      # rather than letting the user log out into the black screen this config
+      # exists to prevent.
+      notify-send -u critical -a "GPU" "Refusing logout-based switch" \
+        "supergfxd asked for a logout. That path is broken on this system; set always_reboot in /etc/supergfxd.conf and reboot instead." 2>/dev/null || true
+      echo "WARNING: supergfxd requested a logout, which is broken here. Reboot instead; do not log out." >&2
+      ;;
+    *)
+      notify-send -a "GPU" "Now $(label_for "$want") mode" "$out" 2>/dev/null || true
+      echo "$want set. $out"
+      ;;
+  esac
+}
+
+next_mode() {
+  require_daemon
+  # -s prints e.g. "[Integrated, Hybrid, AsusMuxDgpu]"
+  mapfile -t modes < <(supergfxctl -s 2>/dev/null | tr -d '[]' | tr ',' '\n' | sed 's/^ *//;s/ *$//' | grep -v '^$')
+  (( ${#modes[@]} )) || { echo "no supported modes reported" >&2; exit 1; }
+
+  local now; now=$(current)
+  local i=0 found=-1
+  for m in "${modes[@]}"; do
+    [[ "$m" == "$now" ]] && found=$i
+    ((i++))
+  done
+
+  set_mode "${modes[$(( (found + 1) % ${#modes[@]} ))]}"
+}
+
+# One call, one spawn: the bar widget polls this instead of shelling out three
+# times per refresh. Fields are tab separated: icon, label, tooltip.
+bar_line() {
+  local mode power pending tip
+  mode=$(current)
+  power=$(supergfxctl -S 2>/dev/null || echo "unknown")
+  pending=$(supergfxctl -p 2>/dev/null || echo "")
+
+  tip="GPU: $mode"
+  [[ -n "$power" ]] && tip="$tip — dGPU $power"
+  # A mode change that has not been applied yet is the one thing worth shouting
+  # about, since nothing else on the desktop says a logout is outstanding.
+  case "$pending" in
+    *[Ll]ogout*) tip="$tip — log out to apply" ;;
+    *[Rr]eboot*) tip="$tip — reboot to apply" ;;
+  esac
+
+  printf '%s\t%s\t%s\n' "$(icon_for "$mode")" "$(label_for "$mode")" "$tip"
+}
+
+case "${1:-status}" in
+  status)
+    printf '%s (dGPU: %s)\n' "$(current)" "$(supergfxctl -S 2>/dev/null || echo unknown)"
+    ;;
+  label)     label_for "$(current)" ;;
+  icon)      icon_for "$(current)" ;;
+  supported) supergfxctl -s 2>/dev/null || echo "unavailable" ;;
+  bar)       bar_line ;;
+  set)       shift; [[ $# -eq 1 ]] || { usage >&2; exit 1; }; set_mode "$1" ;;
+  next)      next_mode ;;
+  -h|--help|help) usage ;;
+  *) usage >&2; exit 1 ;;
+esac

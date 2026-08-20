@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Super-battery mode: clamps only the CPU package power limits.
+#
+# Writes the asus-armoury firmware attributes directly rather than going through
+# `asusctl armoury set`. On this machine asusctl warns "Multiple asusd interfaces
+# devices found", reports the new value as applied, and leaves the kernel
+# attribute unchanged -- its set is a silent no-op. The sysfs values below are
+# what the firmware actually enforces.
+#
+# These are FIRMWARE MINIMUMS. 15/25/35 W is as low as this platform allows; a
+# 5 W cap is not exposed by the firmware at any level.
+#
+# Note this lowers the CEILING, not the floor: at light load the package already
+# draws well under 15 W, so idle battery life is essentially unchanged. What it
+# does is stop sustained load from pulling 35-65 W.
+set -euo pipefail
+
+A=/sys/class/firmware-attributes/asus-armoury/attributes
+
+# name:saver:default
+LIMITS=(
+  "ppt_pl1_spl:15:35"   # sustained
+  "ppt_pl2_sppt:25:35"  # medium-burst
+  "ppt_pl3_fppt:35:65"  # short-burst
+)
+
+need_root() {
+  [[ $EUID -eq 0 ]] || { echo "must run as root (sudo super-battery $1)" >&2; exit 1; }
+}
+
+apply() {
+  local field=$1
+  need_root "${2:-}"
+  for spec in "${LIMITS[@]}"; do
+    IFS=: read -r name saver def <<<"$spec"
+    local want; [[ $field == saver ]] && want=$saver || want=$def
+    if [[ -w $A/$name/current_value ]]; then
+      echo "$want" > "$A/$name/current_value"
+      printf "  %-14s -> %s W\n" "$name" "$(cat "$A/$name/current_value")"
+    else
+      printf "  %-14s !! not writable\n" "$name"
+    fi
+  done
+}
+
+status() {
+  local total_saver=1
+  for spec in "${LIMITS[@]}"; do
+    IFS=: read -r name saver def <<<"$spec"
+    cur=$(cat "$A/$name/current_value" 2>/dev/null || echo "?")
+    [[ $cur == "$saver" ]] || total_saver=0
+    printf "  %-14s = %-3s W  (saver %s / default %s)\n" "$name" "$cur" "$saver" "$def"
+  done
+  # Battery draw is the number that actually matters; show it for context.
+  if [[ -r /sys/class/power_supply/BAT1/current_now ]]; then
+    printf "  %-14s = %.2f W (whole system, instantaneous)\n" "battery draw" \
+      "$(python3 -c "
+c=int(open('/sys/class/power_supply/BAT1/current_now').read())
+v=int(open('/sys/class/power_supply/BAT1/voltage_now').read())
+print(c*v/1e12)")"
+  fi
+  [[ $total_saver -eq 1 ]] && echo "  mode: SUPER-BATTERY" || echo "  mode: normal"
+}
+
+case "${1:-status}" in
+  on)     apply saver on ;;
+  off)    apply default off ;;
+  status) status ;;
+  *) echo "usage: super-battery [on|off|status]" >&2; exit 1 ;;
+esac

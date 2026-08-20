@@ -1,0 +1,102 @@
+#!/bin/bash
+# Nudge bass in the G14 speaker DSP preset and reload it live.
+#
+# Two knobs, both in the adapted preset:
+#   band0 makeup  - real level on fundamentals under 250 Hz (the woofers)
+#   bass_enhancer - synthesised harmonics, i.e. *implied* bass
+# This moves the real one first and the synthetic one at a third of the rate,
+# because over actual woofers too much harmonic synthesis just thickens the mids.
+
+set -euo pipefail
+
+readonly PRESET_NAME="G14 GA403 (adapted)"
+readonly PRESET="$HOME/.local/share/easyeffects/output/$PRESET_NAME.json"
+
+usage() {
+  cat <<'USAGE'
+Usage: omarchy-bass [show | up | down | set <dB> | gain <up|down|set N>]
+
+  show            Current bass and loudness settings
+  up/down         Nudge real bass by 1.5 dB and reload
+  set <dB>        Set band0 makeup directly (sane range roughly 0-12)
+  gain up|down    Nudge overall loudness by 1.5 dB
+  gain set <dB>   Set the compressor makeup gain (0-12; it offsets a -5 dB
+                  input cut, so ~5 is unity and above that leans on the limiter)
+USAGE
+}
+
+[[ -f $PRESET ]] || { echo "preset not found: $PRESET" >&2; exit 1; }
+
+apply() {
+  python3 - "$PRESET" "${1:-}" <<'PY'
+import json, sys
+path, delta = sys.argv[1], sys.argv[2]
+d = json.load(open(path)); o = d["output"]
+mk = o["multiband_compressor#0"]["band0"]["makeup"]
+be = o["bass_enhancer#0"]["amount"]
+
+if delta.startswith("="):
+    new_mk = float(delta[1:])
+else:
+    new_mk = mk + float(delta)
+
+new_mk = max(0.0, min(12.0, round(new_mk, 2)))
+# Harmonics follow the real boost, but at a third of the rate and capped.
+new_be = max(0.0, min(15.0, round(be + (new_mk - mk) / 3.0, 2)))
+
+o["multiband_compressor#0"]["band0"]["makeup"] = new_mk
+o["bass_enhancer#0"]["amount"] = new_be
+json.dump(d, open(path, "w"), indent=4)
+print(f"band0 makeup {mk} -> {new_mk} dB   bass enhancer {be} -> {new_be}")
+PY
+
+  easyeffects -l "$PRESET_NAME" >/dev/null 2>&1 || true
+  notify-send -a "Audio" "Bass updated" "$PRESET_NAME reloaded" 2>/dev/null || true
+}
+
+# Overall loudness. Lives on the compressor's output gain so it sits after the
+# compression and before the limiter, which stays at 0 dB as the hard ceiling.
+# Pushing this far past 5 makes the limiter work harder: louder, but it will start
+# to pump and flatten transients.
+adjust_gain() {
+  python3 - "$PRESET" "$1" <<'PY2'
+import json, sys
+path, delta = sys.argv[1], sys.argv[2]
+d = json.load(open(path)); o = d["output"]
+cur = o["multiband_compressor#0"]["output-gain"]
+new = float(delta[1:]) if delta.startswith("=") else cur + float(delta)
+new = max(0.0, min(12.0, round(new, 2)))
+o["multiband_compressor#0"]["output-gain"] = new
+json.dump(d, open(path, "w"), indent=4)
+print(f"output gain {cur} -> {new} dB" + ("   (above ~5 dB the limiter starts working hard)" if new > 5 else ""))
+PY2
+  easyeffects -l "$PRESET_NAME" >/dev/null 2>&1 || true
+  notify-send -a "Audio" "Loudness updated" "$PRESET_NAME reloaded" 2>/dev/null || true
+}
+
+case "${1:-show}" in
+  show)
+    python3 -c "
+import json;o=json.load(open('$PRESET'))['output']
+mb=o['multiband_compressor#0']
+print('band0 makeup:  ', mb['band0']['makeup'], 'dB   (bass)')
+print('bass enhancer: ', o['bass_enhancer#0']['amount'])
+print('high-pass:     ', o['filter#0']['frequency'], 'Hz')
+print('output gain:   ', mb['output-gain'], 'dB   (loudness; offsets a', mb['input-gain'], 'dB input cut)')
+print('active preset: ', '$(easyeffects -a output 2>/dev/null)')"
+    ;;
+  gain)
+    shift
+    case "${1:-}" in
+      up)   adjust_gain "+1.5" ;;
+      down) adjust_gain "-1.5" ;;
+      set)  [[ $# -eq 2 ]] || { usage >&2; exit 1; }; adjust_gain "=$2" ;;
+      *) usage >&2; exit 1 ;;
+    esac
+    ;;
+  up)   apply "+1.5" ;;
+  down) apply "-1.5" ;;
+  set)  [[ $# -eq 2 ]] || { usage >&2; exit 1; }; apply "=$2" ;;
+  -h|--help|help) usage ;;
+  *) usage >&2; exit 1 ;;
+esac

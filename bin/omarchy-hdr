@@ -1,0 +1,84 @@
+#!/bin/bash
+# Toggle HDR on the internal OLED panel of a ROG Zephyrus G14 (GA403UI).
+#
+# Automatic HDR switching (render:cm_auto_hdr) is deliberately off in
+# ~/.config/hypr/monitors.lua: left on, it dragged the whole desktop in and out
+# of PQ mode whenever any app declared HDR content. This script makes the switch
+# explicit instead -- turn it on for an HDR film or game, off afterwards.
+#
+# Nothing here is persistent. `hyprctl keyword` lives until the next config
+# reload, so monitors.lua remains the source of truth for the boot state.
+
+set -euo pipefail
+
+readonly OUTPUT="eDP-2"
+readonly MODE="2880x1800@120"
+readonly POSITION="0x0"
+readonly SCALE="2"
+
+# Shared with the SDR config in monitors.lua. sdr_min_luminance of 0 matters:
+# the 0.2 nit default lifts the black floor and greys out a true-black OLED.
+#
+# Note this goes through `hyprctl eval`, not `hyprctl keyword`. Omarchy configures
+# Hyprland in Lua, and keyword refuses to run against a non-legacy parser
+# ("keyword can't work with non-legacy parsers. Use eval.").
+readonly COMMON='bitdepth = 10, supports_hdr = 1, supports_wide_color = 1, vrr = 3'
+
+usage() {
+  cat <<'USAGE'
+Usage: omarchy-hdr [on|off|toggle|status]
+
+  on      HDR PQ + wide gamut. Expect SDR content to look flatter.
+  off     10-bit sRGB. The everyday state.
+  toggle  Flip between the two.
+  status  Print the active colour management preset.
+USAGE
+}
+
+current_preset() {
+  hyprctl -j monitors 2>/dev/null |
+    python3 -c "
+import json,sys
+for m in json.load(sys.stdin):
+    if m.get('name') == '$OUTPUT':
+        print(m.get('colorManagementPreset','unknown')); break
+else:
+    print('unknown')
+"
+}
+
+apply() {
+  local result
+  result=$(hyprctl eval "hl.monitor({ output = \"$OUTPUT\", mode = \"$MODE\", position = \"$POSITION\", scale = $SCALE, $COMMON, $1 })" 2>&1)
+  if [[ "$result" != ok* ]]; then
+    echo "omarchy-hdr: hyprctl eval failed: $result" >&2
+    return 1
+  fi
+}
+
+hdr_on() {
+  # sdrbrightness lifts SDR content up out of the PQ curve so the desktop is not
+  # dim next to HDR highlights; gamma22 avoids sRGB's linear toe reading as milky
+  # shadows once mapped through PQ.
+  apply 'cm = "hdr", sdrbrightness = 1.2, sdrsaturation = 1.0, sdr_min_luminance = 0, sdr_eotf = "gamma22"' || return 1
+  notify-send -a "Display" "HDR on" "Wide gamut + PQ. SDR content will look flatter." 2>/dev/null || true
+}
+
+hdr_off() {
+  apply 'cm = "srgb", sdr_min_luminance = 0' || return 1
+  notify-send -a "Display" "HDR off" "10-bit sRGB." 2>/dev/null || true
+}
+
+case "${1:-toggle}" in
+  on)     hdr_on ;;
+  off)    hdr_off ;;
+  status) current_preset ;;
+  toggle)
+    case "$(current_preset)" in
+      hdr|hdredid) hdr_off ;;
+      *)           hdr_on ;;
+    esac
+    ;;
+  -h|--help|help) usage ;;
+  *) usage >&2; exit 1 ;;
+esac
